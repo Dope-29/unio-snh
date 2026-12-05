@@ -1,0 +1,296 @@
+﻿UNIO / NEUROROUTE - TECHNICAL PROJECT SUMMARY
+Generated: 2026-12-05
+
+======================================================================
+1. PROJECT PURPOSE AND CURRENT SCOPE
+======================================================================
+UNIO is a browser-based AI workspace backed by a Python API. Its core
+backend feature is a heuristic inference router: it classifies a text
+prompt, optionally retrieves matching passages from uploaded PDFs, chooses
+among configured model variants using task-fit, observed latency, and
+estimated token cost, and may independently verify a generated answer.
+The API returns the answer together with a decision trace, heuristic
+confidence, model/provider identity, and document sources.
+
+This summary describes the code that currently exists in this repository.
+The more ambitious NeuroRoute plan file describes planned features beyond
+the implemented application. In particular, this implementation does not
+currently provide SSE streaming, a DAG executor, a fitted confidence
+calibrator, offline evaluation/replay scripts, image/audio input, feedback
+collection endpoints, cache use, or dynamic provider registration.
+
+======================================================================
+2. TECHNOLOGY STACK AND RUNTIME LAYOUT
+======================================================================
+Frontend:
+- Static HTML, CSS, and vanilla JavaScript under forntend/; there is no
+  frontend build system or package manager configuration.
+- The frontend calls the API at window.NEUROUTE_API when defined, otherwise
+  http://localhost:8000.
+- The workspace has authentication UI, a prompt composer, PDF upload,
+  answer and source display, model-routing trace display, recent-chat
+  history, and a Models dialog.
+- Recent chats are stored in browser localStorage, keyed by account email.
+  They are not persisted to the API or PostgreSQL and are only available in
+  the browser profile where they were created.
+- The browser currently submits each prompt as a standalone query. It does
+  not send prior conversation turns as model context.
+- The Models dialog collects provider name, base URL, key, and model ID in
+  form fields, but does not store these values or call a backend endpoint.
+  It explains that provider setup must be done on the server. Live routing
+  only recognizes the built-in Gemini and Kimi providers.
+
+Backend:
+- Python 3.11 container, FastAPI and Uvicorn.
+- Async PostgreSQL access through asyncpg, using a connection pool.
+- pgvector extension for document embeddings and PostgreSQL full-text search.
+- OpenAI Python SDK's AsyncOpenAI client for OpenAI-compatible provider APIs.
+- pypdf extracts PDF text. fastembed loads BAAI/bge-small-en-v1.5 locally
+  to produce document vectors; the embedder is initialized lazily and
+  reused in process memory.
+- python-dotenv reads the root .env file in the backend process.
+- Pydantic request/response models are defined in backend/app/types.py.
+
+Deployment:
+- docker-compose.yml defines PostgreSQL 16 with pgvector and the API
+  container. The API waits for PostgreSQL's health check and receives its
+  DATABASE_URL from compose.
+- PostgreSQL is published on localhost port 5432; the API is published on
+  localhost port 8000.
+- A named Docker volume preserves database files. backend/schema.sql is
+  mounted as PostgreSQL's initial database bootstrap script.
+- The backend Dockerfile installs backend/requirements.txt, copies the
+  backend directory, and starts uvicorn app.main:app.
+- backend/config.yaml contains app/database defaults, an empty models map,
+  and a default confidence value. Current router code reads provider/model
+  settings primarily from environment variables; it does not load most
+  settings from config.yaml.
+
+======================================================================
+3. AUTHENTICATION AND REQUEST ACCESS
+======================================================================
+Routes under /api/auth provide signup, login, current-user lookup, and
+logout. Signup requires first and last name, a Gmail address, and a password
+of at least eight characters containing an uppercase letter, a number, and
+a symbol. Email syntax and domain deliverability are checked with
+email-validator; non-Gmail addresses are rejected.
+
+Passwords are stored as a random salt plus a hashlib.scrypt hash. Login
+uses hmac.compare_digest to compare the derived password hash. Session
+bearer tokens are generated with secrets.token_urlsafe; only SHA-256 hashes
+of tokens are stored in auth_sessions. Sessions expire after 30 days.
+Protected routes look up a valid, unexpired bearer token on each request.
+Logout removes the token hash from the database.
+
+The application lifespan creates users/auth_sessions tables if needed and
+adds requests.user_id to an existing requests table. CORS currently allows
+all origins, methods, and headers; deployment outside local development
+should restrict those values.
+
+======================================================================
+4. REQUEST AND ROUTING PROCESS FLOW
+======================================================================
+POST /api/query accepts JSON matching QueryRequest: a nonempty prompt of at
+most 12,000 characters. The endpoint requires authentication. The successful
+response contains request_id, answer, model, provider, confidence, decision,
+sources, and trace.
+
+Processing sequence:
+1. Trim prompt and compute local features with inspect_prompt(): task type,
+   complexity, risk, retrieval flag, arithmetic expression, output token
+   budget, reasoning-needed flag, and approximate input-token count.
+2. Insert a requests row with the original query, SHA-256 query hash,
+   feature JSON, complexity, risk, and owning user ID. Write an analysis
+   node and add it to the trace.
+3. If the prompt appears to refer to a syllabus, regulation, document, or
+   uploaded material, run document retrieval. Matching passages are added
+   to sources, the retrieve node is logged, and their approximate token
+   sizes are added to estimated input tokens.
+4. Load historical successful model-call averages from model_calls. The
+   router uses average latency and token counts as observed performance
+   information when scoring model candidates.
+5. If the prompt parses as arithmetic, evaluate it locally and return the
+   calculator result without a model call. Otherwise score enabled model
+   candidates and call the highest-ranked candidate.
+6. If the first generation call fails, record the failure and try a
+   remaining configured provider, or another model from the same provider
+   if there is no other provider available.
+7. For high-risk, complex, or retrieval-backed requests, attempt a separate
+   verification call, generally using a different provider from the
+   generator. The verifier is asked for JSON with pass, fail, or unsure.
+8. A verifier failure may trigger generation with a different provider.
+   The final policy accepts only if confidence reaches the applicable
+   threshold; high-risk requests additionally require a verifier pass.
+   Otherwise the API appends an abstention warning to its answer.
+9. Persist final answer, decision, confidence, elapsed time, trace graph,
+   escalation count, node records, call metrics, and a decision record.
+10. Return the structured QueryResponse.
+
+Exceptions not explicitly handled as validation errors become HTTP 502 with
+an error type in the detail. The request is marked error where possible.
+
+======================================================================
+5. PROMPT FEATURES AND MODEL SELECTION
+======================================================================
+Feature extraction is regular-expression and keyword based; it is not a
+learned classifier. Task precedence is coding, synthesis, reasoning, then
+short_answer. The detector checks terms such as code/debug/SQL/Python,
+summarize/compare/explain/design, and why/how/prove. High risk is assigned
+for terms including medicine, dosage, legal, loan, investment, self-harm,
+exam rule, and fee deadline. Retrieval is requested by terms including
+syllabus, regulation, according to, document, and uploaded.
+
+Complexity begins at 0.12 and receives fixed additions for long prompts,
+reasoning, coding, arithmetic-like expressions, and multiple questions; it
+is capped at 1. Output token caps are 120 for short answers, 650 for
+synthesis, 900 for reasoning, and 1,100 for coding, with brief-answer
+phrases lowering the cap to 120. These values are policy heuristics rather
+than measured complexity or answer quality.
+
+Built-in candidate models are configured as follows (environment variable
+names can override the defaults):
+- Gemini fast: MODEL_GEMINI_FAST, default gemini-3.5-flash-lite.
+- Gemini quality: MODEL_GEMINI_QUALITY, default gemini-3.8-flash.
+- Kimi standard: MODEL_KIMI, default kimi-k3.
+- Optional Kimi quality: MODEL_KIMI_QUALITY, included only when set.
+
+Task-fit priors are hard-coded per candidate and task. Candidate score
+combines three normalized terms:
+- 58% task-fit score, based on distance from a task/risk target fit.
+- 27% latency score, based on latency per output token; observed averages
+  replace the initial model latency priors when available.
+- 15% cost score, using estimated input/output tokens and configured USD per
+  million token rates. Unknown rates receive a middle score of 0.5.
+
+Gemini rates default to zero unless explicitly configured, reflecting the
+code's assumed free-tier token pricing; actual project quota/access is not
+checked. Kimi rates default to zero only when
+KIMI_FREE_QUOTA_CONFIRMED=true. This flag enables Kimi and records the
+operator's no-cost-quota confirmation; it does not independently verify
+quota. Otherwise Kimi can appear as a disabled/hypothetical option if a key
+exists, but it is excluded from live model selection.
+
+Scoring outputs include the route score, task-fit prior, estimated latency,
+estimated cost, expected output tokens, heuristic confidence estimate,
+latency basis, and a natural-language scoring reason. They are explicitly
+not benchmark accuracy or calibrated probabilities. Historical performance
+is aggregated across users in the request path, by provider and model.
+
+======================================================================
+6. PROVIDER GATEWAY
+======================================================================
+backend/app/gateway.py centralizes model calls. Gemini uses the OpenAI-
+compatible Generative Language API endpoint. Kimi uses a configurable base
+URL (KIMI_BASE_URL or MOONSHOT_BASE_URL), defaulting to
+https://api.moonshot.ai/v1. Both use AsyncOpenAI with retries disabled and a
+35-second timeout.
+
+Provider keys are read from environment names GEMINI_API_KEY / GOOGLE_API_KEY
+and KIMI_API_KEY / MOONSHOT_API_KEY. The gateway exposes provider status,
+client construction, answer generation, and JSON-format verification.
+Generation asks for an accurate answer and tells the model to state
+uncertainty. Verification asks a second model to check an answer against the
+question/evidence and return a JSON verdict. Token counts and elapsed time
+are logged for successful/failed calls. Current cost_usd logging writes
+zero for calls; cost is estimated by the router for scoring, not calculated
+from actual billed provider usage in model_calls.
+
+======================================================================
+7. PDF INGESTION AND RETRIEVAL
+======================================================================
+POST /api/documents is authenticated and accepts a PDF up to 15 MiB. The
+backend verifies the filename extension, reads the file with pypdf, extracts
+text page by page, and splits each page into overlapping character windows
+of 900 characters with a 150-character overlap. Each chunk receives a
+384-dimensional BAAI/bge-small-en-v1.5 embedding generated locally.
+
+Documents are deduplicated by SHA-256. Re-uploading the same content updates
+the stored name, removes its old chunks, and inserts freshly extracted
+chunks/embeddings in a transaction. The response reports document ID, name,
+page count, chunk count, and whether any text was indexed.
+
+When retrieval is enabled, the backend forms PostgreSQL English full-text
+query terms and compares both tsvector matches and vector distance. It
+selects up to four top-ranked chunks using text rank plus cosine similarity
+(1 minus pgvector cosine distance). Each source sent to the model contains
+document name, page, and a snippet capped at 360 characters in the returned
+source list. Retrieved evidence is appended to the prompt. Search currently
+runs over all stored documents: documents/chunks have no owner field and
+are not isolated by user. Uploaded content is therefore shared across
+accounts in the current schema and retrieval implementation.
+
+======================================================================
+8. DATABASE MODEL AND OBSERVABILITY
+======================================================================
+PostgreSQL schema in backend/schema.sql creates the pgvector extension and
+these data areas:
+- users, auth_sessions: accounts and hashed bearer sessions.
+- requests: prompt/hash, features, risk, graph/trace, final answer,
+  decision, confidence, escalation count, latency, and user ID.
+- node_runs: execution node type, tier, dependency metadata, status,
+  output/error, and latency.
+- model_calls: provider/model/role, tokens, latency, cost, status, error.
+- decisions: policy signals, confidence, threshold, action, and reason.
+- documents, chunks: PDF metadata, extracted text, page, vector, and
+  generated English tsvector, with document/full-text indexes.
+- feedback, response_cache, router_params, eval_items, eval_outputs, and
+  eval_results: schema scaffolding for features not currently connected to
+  implemented API workflows.
+
+The asyncpg pool has min_size 2, max_size 5, 10-second command timeout,
+registers pgvector for each connection, and configures JSONB conversion.
+SQL uses positional parameters. The lifespan closes the pool on shutdown.
+
+Observability APIs:
+- GET /health: database availability check.
+- GET /api/routing/options: model candidates, provider key/enabled state,
+  eligible/hypothetical models, and policy notes.
+- GET /api/admin/summary: per-account request summary, call usage by model,
+  and decision counts. This route still exists in the backend even though
+  its old activity/statistics workspace panel was removed.
+- GET /api/requests/{request_id}: authenticated per-user request, node, and
+  decision details; returns 404 if the request does not belong to caller.
+
+======================================================================
+9. EXISTING TESTS AND DEVELOPMENT NOTES
+======================================================================
+backend/tests/test_router.py covers local percentage calculation, retrieval
+and risk feature detection, and rejection of unsafe/invalid arithmetic
+expressions. The project requirements file currently does not include
+pytest, even though this test module imports it. During the recent check,
+pytest could not be invoked in the local environment because pytest was not
+installed; the tested router assertions were run directly and passed.
+
+There is no implemented endpoint for conversation history, dynamic model
+registration, provider-key management, streaming, evaluations, or feedback.
+The frontend's local chat persistence and Models dialog are UI-only features
+with respect to those backend capabilities.
+
+======================================================================
+10. IMPORTANT TECHNICAL LIMITATIONS
+======================================================================
+- Routing, risk labels, task fit, confidence, and verification thresholds
+  are heuristic. No calibration dataset or measured quality guarantee is
+  currently connected.
+- Normal requests use a 0.70 confidence threshold; high-risk requests use
+  0.85 and also require verifier verdict pass. A failed/unsure verifier can
+  lead to abstention. Verification errors are logged in the trace.
+- A verifier call excludes the generator provider. If no other enabled
+  provider/model is available, verification cannot run successfully.
+- The schema contains graph and DAG-like node records, but the active flow
+  is a sequential function in main.py, not a generic graph executor.
+- Database request/node/call logging is synchronous with the user request;
+  there is no background logging queue in the active code.
+- Documents are global rather than user-owned; retrieval may include a PDF
+  uploaded by another account.
+- Chat history is browser-local and is not sent to the backend as context.
+- Dynamic APIs entered in the Models dialog do not affect the router.
+- The models map in config.yaml is empty and is not the live model registry.
+- CORS allows all origins; API binds to all interfaces inside its container
+  but compose only publishes it on localhost.
+- Cache, evaluation, calibration, feedback, image, and audio tables or
+  plans should not be mistaken for currently active endpoints/features.
+- The router's estimated call costs are not actual provider billing records;
+  successful model_calls currently persist cost_usd as zero.
+
+END OF SUMMARY

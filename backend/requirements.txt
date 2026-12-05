@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+sse-starlette
+python-multipart
+openai
+asyncpg
+pgvector
+fastembed
+numpy
+scikit-learn
+pypdf
+pyyaml
+python-dotenv
+pydantic
+email-validator

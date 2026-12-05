@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: unio-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: neuroroute
+      POSTGRES_USER: neuroroute
+      POSTGRES_PASSWORD: neuroroute_local_dev
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - neuroroute_pgdata:/var/lib/postgresql/data
+      - ./backend/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U neuroroute -d neuroroute"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: unio-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://neuroroute:neuroroute_local_dev@postgres:5432/neuroroute
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+
+volumes:
+  neuroroute_pgdata:

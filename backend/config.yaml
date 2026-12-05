@@ -1,0 +1,11 @@
+app:
+  name: UNIO
+  environment: development
+database:
+  min_pool_size: 2
+  max_pool_size: 5
+  command_timeout_seconds: 10
+  log_queue_size: 1000
+models: {}
+thresholds:
+  default_confidence: 0.75
